@@ -1017,7 +1017,7 @@ export function updateActiveTabUrl(
   return {
     ...workspace,
     tabs: workspace.tabs.map((tab) =>
-      tab.id === activeTabId ? { ...tab, url, title: titleFromUrl(url), isLoading: true, updatedAt: now } : tab
+      tab.id === activeTabId ? { ...tab, url, title: titleFromUrl(url), isLoading: true, lastError: null, updatedAt: now } : tab
     )
   };
 }

@@ -602,7 +602,7 @@ function registerIpc(ipcMain: Electron.IpcMain, visible: Promise<void>): void {
       return null;
     }
     const updated = updateActiveTabUrl(workspace, input, Date.now(), { searchBaseUrl: process.env.MB_FIXTURE_BASE_URL });
-    return saveWorkspace(updated);
+    return saveWorkspace(updated, { navigate: true });
   });
   ipcMain.handle(IPC_CHANNELS.tabReloadActive, () => ({ ok: tabViewManager?.reloadActive() ?? false }));
   ipcMain.handle(IPC_CHANNELS.tabStopActive, () => ({ ok: tabViewManager?.stopActive() ?? false }));
@@ -795,10 +795,10 @@ function updateWorkspace(mutator: (workspace: WorkspaceState) => WorkspaceState)
   return saveWorkspace(updated);
 }
 
-function saveWorkspace(workspace: WorkspaceState): WorkspaceState {
+function saveWorkspace(workspace: WorkspaceState, options?: { navigate: boolean }): WorkspaceState {
   const saved = markWorkspaceSaved(workspace);
   workspaceStore?.save(saved);
-  syncRuntimeWorkspace(saved);
+  syncRuntimeWorkspace(saved, options?.navigate);
   emitWorkspaceChanged(saved);
   return saved;
 }
@@ -1026,9 +1026,9 @@ function createContainerTabFromWindowOpen(containerId: string, url: string, open
   updateWorkspace((workspace) => createTab(workspace, containerId, url, Date.now(), openerId));
 }
 
-function syncRuntimeWorkspace(workspace: WorkspaceState): void {
+function syncRuntimeWorkspace(workspace: WorkspaceState, navigate = false): void {
   if (workspace.activeContainerId) void prepareContainer(workspace, workspace.activeContainerId);
-  tabViewManager?.setWorkspace(workspace);
+  tabViewManager?.setWorkspace(workspace, navigate);
   syncViewStacking();
 }
 

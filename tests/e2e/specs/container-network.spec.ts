@@ -55,6 +55,8 @@ test('routes real browser requests per container and restores encrypted proxy an
   const proxyPort = await getFreePort();
   await new Promise<void>((resolve) => origin.listen(originPort, '127.0.0.1', resolve));
   await new Promise<void>((resolve) => proxy.listen(proxyPort, '127.0.0.1', resolve));
+  // This port only exists on the SSH side of the tunnel.
+  const remoteOnlyPort = await getFreePort();
   const host = utils.generateKeyPairSync('ed25519');
   const account = utils.generateKeyPairSync('ed25519', { passphrase, cipher: 'aes256-ctr', rounds: 1 });
   const keyPath = join(userDataDir, 'test-key');
@@ -72,7 +74,7 @@ test('routes real browser requests per container and restores encrypted proxy an
       else ctx.reject();
     });
     client.on('tcpip', (accept, reject, info) => {
-      if (info.destIP !== '127.0.0.1' || info.destPort !== originPort) { rejectedForwards++; reject(); return; }
+      if (info.destIP !== '127.0.0.1' || ![originPort, remoteOnlyPort].includes(info.destPort)) { rejectedForwards++; reject(); return; }
       forwards++;
       const channel = accept();
       const socket = connect(originPort, '127.0.0.1');
@@ -443,6 +445,27 @@ test('routes real browser requests per container and restores encrypted proxy an
     await expect(restoredDialog.getByRole('button', { name: '代理检测' })).toHaveCount(0);
     await restoredDialog.getByText('保存并应用').click();
     await expect(shell.locator('.networkStatus')).toContainText('直连');
+    const remoteUrl = `http://127.0.0.1:${remoteOnlyPort}/management.html`;
+    const address = shell.getByLabel('地址栏', { exact: true });
+    await address.fill(remoteUrl);
+    await address.press('Enter');
+    const currentTab = () => shell.evaluate(async () => {
+      const state = await window.multiBrowser.stateGet();
+      return state.tabs.find(tab => tab.id === state.activeTabByContainer[state.activeContainerId!]);
+    });
+    await expect.poll(async () => (await currentTab())?.lastError).toContain('ERR_CONNECTION_REFUSED');
+    await shell.evaluate(({ client, profile, password }) => window.multiBrowser.updateNetwork(client, {
+      profile, secret: password
+    }), { client, profile, password });
+    await expect(shell.locator('.networkStatus')).toContainText('SSH');
+    await expect(address).toHaveValue(remoteUrl);
+    await address.press('Enter');
+    await expect.poll(async () => {
+      const remote = browser!.contexts().flatMap(ctx => ctx.pages()).find(p => p.url() === remoteUrl);
+      return remote?.locator('body').textContent({ timeout: 500 }).catch(() => null);
+    }).toBe('origin response');
+    await expect.poll(currentTab).toMatchObject({ url: remoteUrl, isLoading: false, lastError: null });
+    await shell.evaluate(id => window.multiBrowser.updateNetwork(id, { profile: { mode: 'direct' } }), client);
     await shell.evaluate(async () => {
       for (let i = 0; i < 14; i++) {
         await window.multiBrowser.changeNetworkProfile({

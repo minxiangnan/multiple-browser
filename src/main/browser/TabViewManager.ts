@@ -64,7 +64,7 @@ export class TabViewManager {
     private readonly options: TabViewManagerOptions = {}
   ) {}
 
-  setWorkspace(workspace: WorkspaceState): void {
+  setWorkspace(workspace: WorkspaceState, navigate = false): void {
     if (this.workspace?.ui.deepSleepMinutes !== workspace.ui.deepSleepMinutes) {
       for (const id of this.idleTimers.keys()) this.cancelSleep(id);
       if (!workspace.ui.deepSleepMinutes) {
@@ -75,7 +75,7 @@ export class TabViewManager {
     }
     this.workspace = workspace;
     this.removeClosedTabViews(workspace);
-    this.syncActiveTab();
+    this.syncActiveTab(navigate);
   }
 
   setContentBounds(bounds: ViewBounds): void {
@@ -258,7 +258,7 @@ export class TabViewManager {
     }
   }
 
-  private syncActiveTab(): void {
+  private syncActiveTab(navigate = false): void {
     const activeTab = this.getActiveTab();
     if (!activeTab || !this.contentBounds) {
       return;
@@ -276,7 +276,8 @@ export class TabViewManager {
       this.updateIdleState(item, item.containerId === activeTab.containerId);
     }
 
-    if (runtime.loadedUrl !== activeTab.url) {
+    // An explicit address submission retries even a previously failed URL.
+    if (navigate || runtime.loadedUrl !== activeTab.url) {
       this.loadTabUrl(activeTab, runtime);
     }
 
