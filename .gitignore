@@ -1,0 +1,27 @@
+node_modules/
+out/
+release/
+test-results/
+tests/artifacts/
+dist/
+.tmp-*/
+*.log
+.codex/
+.claude/
+.mcp.json
+
+# Local workspace and credentials
+/docs/v20260704112104/
+/CLAUDE.md
+.env
+.env.*
+!.env.example
+.npmrc
+*.pem
+*.key
+*.p12
+*.pfx
+id_rsa
+id_ed25519
+/network-secrets/
+/Partitions/
