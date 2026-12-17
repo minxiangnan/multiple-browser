@@ -17,9 +17,8 @@ export async function portableFixture(root: string, baseline: string) {
   const manual = process.env.MB_PORTABLE_MODE === 'manual';
   const rollback = process.env.MB_PORTABLE_MODE === 'rollback';
   const live = process.env.MB_PORTABLE_MODE === 'github';
-  if (!manual) {
+  if (!manual && !live) {
     const resources = ['resources/PortableUpdate.exe', 'resources/portable.version'];
-    if (live) resources.push('resources/app-update.yml');
     execFileSync('tar.exe', ['-xf', zip, ...resources], { cwd: directory });
   }
   const lock = rollback ? spawn('powershell.exe', ['-NoProfile', '-Command',
@@ -41,7 +40,7 @@ export async function portableFixture(root: string, baseline: string) {
     await new Promise<void>(resolve => server.listen(port, '127.0.0.1', resolve));
   }
   return {
-    version, manual, rollback, exePath,
+    version, manual, rollback, live, exePath,
     async verifyDownload() {
       if (!live) return;
       const download = join(root, 'multiple-browser-portable-updater', 'pending', filename);

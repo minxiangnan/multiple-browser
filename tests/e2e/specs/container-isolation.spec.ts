@@ -1,11 +1,12 @@
 import { chromium, expect, test } from '@playwright/test';
-import { writeFileSync } from 'node:fs';
+import { readFileSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { join } from 'node:path';
 import type { Browser, Page } from '@playwright/test';
 import { startFixtureServer } from '../fixtures/server';
 import { portableFixture } from '../helpers/portableUpgrade';
-import { closeMainWindow, getCompiledAppExePath, getFreePort, killProcessTree, launchCompiledApp, waitForCdp } from '../helpers/launchApp';
+import { closeMainWindow, getCompiledAppExePath, getFreePort, killProcessTree, launchCompiledApp, launchProductionCompiledApp, waitForCdp } from '../helpers/launchApp';
 import { createTestUserDataDir, removeTestUserDataDir } from '../helpers/userData';
 
 test('keeps cookies and browser storage isolated between containers in the compiled Windows exe', async () => {
@@ -19,6 +20,7 @@ test('keeps cookies and browser storage isolated between containers in the compi
   if (target) test.setTimeout(300_000);
   const exePath = portable?.exePath ?? getCompiledAppExePath();
   const fixtureServer = await startFixtureServer({ port: fixturePort });
+  const proxyServer = await startFixtureServer();
   let appProcess = launchCompiledApp({
     exePath,
     extraEnv: portable ? { LOCALAPPDATA: userDataDir } : undefined,
@@ -40,8 +42,10 @@ test('keeps cookies and browser storage isolated between containers in the compi
       throw new Error('Expected an active default container');
     }
 
+    await shell.evaluate(id => window.multiBrowser.updateNetwork(id, { profile: { mode: 'direct' } }), adminId);
     await navigateActiveTab(shell, browser, `${fixtureServer.baseUrl}/login?user=admin_user`);
-    await navigateActiveTab(shell, browser, `${fixtureServer.baseUrl}/storage?user=admin_storage`);
+    const adminStorage = await navigateActiveTab(shell, browser, `${fixtureServer.baseUrl}/storage?user=admin_storage`);
+    await expect(adminStorage.locator('#storage-user')).toHaveText('admin_storage');
 
     const withClient = await shell.evaluate(async () =>
       window.multiBrowser.createContainer({ groupId: 'g_work', name: 'Client 1', color: '#f5222d' })
@@ -51,8 +55,12 @@ test('keeps cookies and browser storage isolated between containers in the compi
       throw new Error('Expected Client 1 to become the active container');
     }
 
+    await shell.evaluate(({ id, port }) => window.multiBrowser.updateNetwork(id, {
+      profile: { mode: 'proxy', protocol: 'http', host: '127.0.0.1', port, username: '' }
+    }), { id: clientId, port: proxyServer.port });
     await navigateActiveTab(shell, browser, `${fixtureServer.baseUrl}/login?user=client_user`);
-    await navigateActiveTab(shell, browser, `${fixtureServer.baseUrl}/storage?user=client_storage`);
+    const clientStorage = await navigateActiveTab(shell, browser, `${fixtureServer.baseUrl}/storage?user=client_storage`);
+    await expect(clientStorage.locator('#storage-user')).toHaveText('client_storage');
     const clientPage = await navigateActiveTab(shell, browser, `${fixtureServer.baseUrl}/whoami?slot=client`);
     await expect.poll(() => readFixtureState(clientPage)).toMatchObject({
       cookieUser: 'client_user',
@@ -64,6 +72,7 @@ test('keeps cookies and browser storage isolated between containers in the compi
     });
 
     expect(await readHttpCache(clientPage, 'default')).toBe('client_user');
+    await verifyRoute(shell, clientPage, clientId, '203.0.113.42');
     const clientPartition = await shell.evaluate(async (containerId) => window.multiBrowser.testGetPartitionSummary?.({ containerId }), clientId);
     expect(clientPartition).toMatchObject({
       containerId: clientId,
@@ -95,16 +104,44 @@ test('keeps cookies and browser storage isolated between containers in the compi
     expect(JSON.stringify(adminPartition)).not.toContain('admin_user');
     expect(JSON.stringify(adminPartition)).not.toContain('admin_storage');
     expect(await readHttpCache(adminPage, 'default')).toBe('admin_user');
+    await verifyRoute(shell, adminPage, adminId, '192.0.2.42');
 
     if (target && !portable?.manual) {
-      expect((await shell.evaluate(() => window.multiBrowser.updateStatus())).current).toBe(portable ? '1.0.1' : '1.0.0');
-      await shell.getByTitle('更多', { exact: true }).click();
-      await shell.getByRole('menuitem', { name: '检查更新' }).click();
-      await expect(shell.getByRole('heading', { name: '发现新版本 ' + target })).toBeVisible({ timeout: 45000 });
-      await shell.getByRole('dialog').getByRole('button', { name: '更新', exact: true }).click();
-      const restart = shell.getByRole('dialog').getByRole('button', { name: '重启更新' });
+      const live = portable?.live || installedTarget;
+      let updateShell = shell;
+      if (live) {
+        // The test-mode app suppresses automatic checks. Reopen the same profile as a normal user.
+        await closeMainWindow(shell);
+        await expect.poll(() => appProcess.exitCode).toBe(0);
+        await browser.close();
+        const port = await getFreePort();
+        appProcess = launchProductionCompiledApp({ exePath, userDataDir, cdpPort: port, extraEnv: { LOCALAPPDATA: userDataDir } });
+        await waitForCdp(port, appProcess);
+        browser = await chromium.connectOverCDP('http://127.0.0.1:' + port);
+        updateShell = await waitForRendererPage(browser);
+        const button = updateShell.locator('.releaseButton');
+        await expect(button).toHaveText('更新', { timeout: 75000 });
+        await expect(button).toHaveAttribute('title', 'Multi Browser ' + target);
+        await button.click();
+        await expect(button).toHaveText('重启更新', { timeout: 180000 });
+        await button.click();
+      } else {
+        await shell.getByTitle('更多', { exact: true }).click();
+        await shell.getByRole('menuitem', { name: '检查更新' }).click();
+        await expect(shell.getByRole('heading', { name: '发现新版本 ' + target })).toBeVisible({ timeout: 45000 });
+        await shell.getByRole('dialog').getByRole('button', { name: '更新', exact: true }).click();
+      }
+      const current = (await updateShell.evaluate(() => window.multiBrowser.updateStatus())).current;
+      expect(current).toBe(live ? process.env.MB_PREVIOUS_VERSION : '1.0.1');
+      const restart = updateShell.getByRole('dialog').getByRole('button', { name: '重启更新' });
       await expect(restart).toBeVisible({ timeout: 180000 });
       await portable?.verifyDownload();
+      if (installedTarget) {
+        const filename = 'Multi-Browser-Setup-' + target + '.exe';
+        const hash = (path: string) => createHash('sha512').update(readFileSync(path)).digest('base64');
+        expect(hash(join(userDataDir, 'multiple-browser-updater', 'pending', filename))).toBe(hash(join('release', filename)));
+        console.log('Verified GitHub installer', filename);
+      }
       await restart.click();
       await expect.poll(() => appProcess.exitCode, { timeout: 30000 }).toBe(0);
       const findRestart = () => execFileSync('pwsh', ['-NoProfile', '-Command',
@@ -153,15 +190,23 @@ test('keeps cookies and browser storage isolated between containers in the compi
         cacheUser: `${user}_storage`, indexedStorageUser: `${user}_storage`
       });
       expect(await readHttpCache(page, 'only-if-cached')).toBe(`${user}_user`);
+      await verifyRoute(restored, page, id, user === 'admin' ? '192.0.2.42' : '203.0.113.42');
     }
+    if (target) console.log('Verified both partitions after restart: cookies, localStorage, IndexedDB, Cache Storage, HTTP cache and routes');
   } finally {
     portable?.close();
     await browser?.close().catch(() => undefined);
     await killProcessTree(appProcess);
+    await proxyServer.close();
     await fixtureServer.close();
     await removeTestUserDataDir(userDataDir);
   }
 });
+
+async function verifyRoute(shell: Page, page: Page, id: string, expected: string) {
+  expect(await page.evaluate(async () => (await fetch('/exit-ip-v4', { cache: 'no-store' })).text())).toBe(expected);
+  expect(await shell.evaluate(id => window.multiBrowser.networkExitIp(id, true), id)).toContain(expected);
+}
 
 test('clears and deletes real container storage from the container action menu in the compiled Windows exe', async () => {
   const cdpPort = await getFreePort();

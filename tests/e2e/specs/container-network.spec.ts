@@ -18,6 +18,7 @@ test('routes real browser requests per container and restores encrypted proxy an
   const passphrase = randomUUID();
   let forwards = 0;
   let rejectedForwards = 0;
+  let rejectForward = false;
   let ipChecks = 0;
   let ipv4Available = true;
   let rejectConnection = false;
@@ -74,7 +75,7 @@ test('routes real browser requests per container and restores encrypted proxy an
       else ctx.reject();
     });
     client.on('tcpip', (accept, reject, info) => {
-      if (info.destIP !== '127.0.0.1' || ![originPort, remoteOnlyPort].includes(info.destPort)) { rejectedForwards++; reject(); return; }
+      if (rejectForward || info.destIP !== '127.0.0.1' || ![originPort, remoteOnlyPort].includes(info.destPort)) { rejectedForwards++; reject(); return; }
       forwards++;
       const channel = accept();
       const socket = connect(originPort, '127.0.0.1');
@@ -240,6 +241,11 @@ test('routes real browser requests per container and restores encrypted proxy an
       await fetch(`https://127.0.0.1:${port}/unavailable`, { mode: 'no-cors' }).catch(() => undefined);
     }, await getFreePort());
     expect(rejectedForwards).toBeGreaterThan(rejectedBefore);
+    rejectForward = true;
+    const denied = await page.evaluate(async () => (await fetch('/test', { cache: 'no-store' })).status);
+    expect(denied).toBe(502);
+    expect(directHits).toBe(0);
+    rejectForward = false;
     expect(await shell.evaluate((id) => window.multiBrowser.networkStatus(id), admin)).toBeUndefined();
     expect(forwards).toBeGreaterThan(0);
     await shell.getByTitle('更多', { exact: true }).click();
@@ -465,6 +471,7 @@ test('routes real browser requests per container and restores encrypted proxy an
       return remote?.locator('body').textContent({ timeout: 500 }).catch(() => null);
     }).toBe('origin response');
     await expect.poll(currentTab).toMatchObject({ url: remoteUrl, isLoading: false, lastError: null });
+    console.log('Verified HTTP and SSH failure paths with zero direct hits, then remote loopback retry');
     await shell.evaluate(id => window.multiBrowser.updateNetwork(id, { profile: { mode: 'direct' } }), client);
     await shell.evaluate(async () => {
       for (let i = 0; i < 14; i++) {

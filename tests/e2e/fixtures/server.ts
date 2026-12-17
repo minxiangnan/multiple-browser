@@ -57,6 +57,13 @@ function handleRequest(
 ): void {
   const url = new URL(request.url ?? '/', `http://${context.host}:${context.port}`);
 
+  if (url.pathname === '/exit-ip-v4') {
+    // An HTTP proxy receives the absolute URL; the origin receives only the path.
+    response.setHeader('Cache-Control', 'no-store');
+    respondText(response, request.url?.startsWith('http://') ? '203.0.113.42' : '192.0.2.42');
+    return;
+  }
+
   if (url.pathname === '/partition-cache') {
     response.writeHead(200, { 'Cache-Control': 'private, max-age=3600', 'Content-Type': 'text/plain' });
     response.end(readCookie(request.headers.cookie, 'mb_user'));
@@ -344,10 +351,13 @@ function storagePage(user: string): string {
       request.onsuccess = () => {
         const tx = request.result.transaction('values', 'readwrite');
         tx.objectStore('values').put(fixtureUser, 'mb_storage_user');
-        tx.oncomplete = () => request.result.close();
+        tx.oncomplete = async () => {
+          request.result.close();
+          const cache = await caches.open('mb-fixture-cache');
+          await cache.put('/storage-cache-entry', new Response(fixtureUser));
+          document.querySelector('#storage-user').textContent = fixtureUser;
+        };
       };
-      caches.open('mb-fixture-cache').then((cache) => cache.put('/storage-cache-entry', new Response(fixtureUser)));
-      document.querySelector('#storage-user').textContent = fixtureUser;
     </script>
   `);
 }

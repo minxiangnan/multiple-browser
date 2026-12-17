@@ -29,9 +29,11 @@ interface Route {
   close?: () => void;
 }
 
-function routeSignature(profile: NetworkProfile) {
+function routeSignature(profile: NetworkProfile, profileId?: string) {
   const credential = 'credentialId' in profile ? profile.credentialId : undefined;
-  return createHash('sha256').update(JSON.stringify([normalize(profile), credential])).digest('hex');
+  const signature = createHash('sha256').update(JSON.stringify([normalize(profile), credential]));
+  if (profileId) signature.update(profileId);
+  return signature.digest('hex');
 }
 
 function isProxy(profile?: NetworkProfile): profile is SavedNetwork['profile'] {
@@ -164,17 +166,21 @@ export class ContainerNetwork {
   profileExits(profiles: SavedNetwork[]) {
     const results: Record<string, ExitInfo> = {};
     for (const { id, profile } of profiles) {
-      const cached = this.readExit('profile-' + id, routeSignature(profile));
+      const cached = this.readExit('profile-' + id, routeSignature(profile, id));
       if (cached) results[id] = cached;
     }
     return results;
   }
 
-  async exitIp({ id }: Container, refresh: boolean): Promise<string | undefined> {
+  async exitIp({ id, networkProfileId, network }: Container, refresh: boolean): Promise<string | undefined> {
     const ses = session.fromPartition(getContainerPartition(id));
     if (this.blocked.has(ses)) return '线路已暂停';
     const route = this.routes.get(ses);
     if (!route) return '线路未就绪';
+    const expectedMode = networkProfileId !== undefined || isProxy(network) ? 'fixed_servers' : network?.mode ?? 'system';
+    if (route.profileId !== networkProfileId || route.proxy.mode !== expectedMode) {
+      return '线路未就绪';
+    }
     if (!refresh && !route.exitIp) {
       const cached = this.readExit(id, route.signature);
       if (cached && isIP(cached.ip) === 4) {
@@ -357,7 +363,7 @@ export class ContainerNetwork {
       if (profileId !== undefined && (!profileId || !isProxy(network))) throw new Error('找不到有效代理配置');
       if (network === undefined) network = { mode: 'system' };
       const route = await this.prepare(normalize(network), this.secret(network), false, id);
-      route.signature = routeSignature(network);
+      route.signature = routeSignature(network, profileId);
       route.profileId = profileId;
       try { await ses.setProxy(route.proxy); } catch (error) { route.close?.(); throw error; }
       this.routes.set(ses, route);
@@ -379,7 +385,7 @@ export class ContainerNetwork {
     if ('profileId' in input) {
       const saved = profiles.find((item) => item.id === input.profileId);
       if (!input.profileId || !saved || !isProxy(saved.profile)) throw new Error('找不到有效代理配置');
-      return this.apply([container], saved.profile, this.secret(saved.profile), () => persist(), container.network);
+      return this.apply([container], saved.profile, this.secret(saved.profile), () => persist(), container.network, saved.id);
     }
     return this.saveSettings([container], input, container.network, persist);
   }
@@ -408,10 +414,10 @@ export class ContainerNetwork {
       const saved = persist(existing ? profiles.map((item) => item.id === id ? entry : item) : [...profiles, entry]);
       const exit = change.testedExit;
       if (saved && exit && isIP(exit.ip) && typeof exit.country === 'string') {
-        this.writeExit('profile-' + id, routeSignature(profile), { ip: exit.ip, country: exit.country });
+        this.writeExit('profile-' + id, routeSignature(profile, id), { ip: exit.ip, country: exit.country });
       }
       return saved;
-    });
+    }, id);
   }
 
   async test(input: NetworkSettingsInput, old?: NetworkProfile, profileId?: string): Promise<NetworkTestResult> {
@@ -461,7 +467,7 @@ export class ContainerNetwork {
       this.routes.set(probe, route);
       const exit = await this.queryIp(probe, route);
       if (exit && profileId && old && input.secret === undefined && JSON.stringify(normalize(old)) === JSON.stringify(profile)) {
-        this.writeExit('profile-' + profileId, routeSignature(old), exit);
+        this.writeExit('profile-' + profileId, routeSignature(old, profileId), exit);
       }
       return { elapsed, exit };
     } finally {
@@ -474,7 +480,7 @@ export class ContainerNetwork {
   }
 
   private async saveSettings(containers: Container[], input: NetworkSettingsInput, old: NetworkProfile | undefined,
-    persist: (profile: NetworkProfile) => WorkspaceState | null) {
+    persist: (profile: NetworkProfile) => WorkspaceState | null, profileId?: string) {
     this.assertIdle();
     let createdSecret: string | undefined;
     try {
@@ -494,7 +500,7 @@ export class ContainerNetwork {
         }
         if (profile.mode === 'ssh' && profile.auth === 'password' && !secret) throw new Error('请输入 SSH 密码');
       }
-      return await this.apply(containers, profile, secret, () => persist(profile), old);
+      return await this.apply(containers, profile, secret, () => persist(profile), old, profileId);
     } catch (error) {
       if (createdSecret) this.removeSecret(createdSecret);
       throw error;
@@ -502,7 +508,7 @@ export class ContainerNetwork {
   }
 
   private async apply(containers: Container[], profile: NetworkProfile, secret: string,
-    persist: () => WorkspaceState | null, old?: NetworkProfile) {
+    persist: () => WorkspaceState | null, old?: NetworkProfile, profileId?: string) {
     this.assertIdle();
     let finish!: (workspace: WorkspaceState | null) => void;
     this.changing = new Promise(resolve => { finish = resolve; });
@@ -510,10 +516,11 @@ export class ContainerNetwork {
     const opened = new Set(containers.filter(({ id }) => this.requests.has(id)));
     const pending: { id: string; ses: Session; route?: Route; wasBlocked: boolean }[] = [];
     try {
-      const signature = routeSignature(profile);
+      const signature = routeSignature(profile, profileId);
       for (const { id } of opened) {
         const ses = this.watch(id);
-        if (this.routes.get(ses)?.signature === signature && !this.blocked.has(ses) && !this.failures.has(id)) continue;
+        const current = this.routes.get(ses);
+        if (current?.signature === signature && !this.blocked.has(ses) && !this.failures.has(id)) continue;
         pending.push({ id, ses, wasBlocked: this.blocked.has(ses) });
         this.blocked.add(ses);
       }
@@ -538,12 +545,8 @@ export class ContainerNetwork {
         this.routes.set(ses, route);
         this.blocked.delete(ses);
         this.refreshPages(ses);
-        if (previous?.signature === route.signature) {
-          route.exitIp = previous?.exitIp;
-        } else {
-          this.clearIp(id);
-          route.exitIp = this.detectIp(id, ses, route);
-        }
+        this.clearIp(id);
+        route.exitIp = this.detectIp(id, ses, route);
         this.report(id);
       }
       if (old && 'credentialId' in old && old.credentialId &&
