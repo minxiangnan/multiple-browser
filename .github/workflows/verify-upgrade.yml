@@ -1,0 +1,65 @@
+name: Verify published Windows upgrades
+on:
+  workflow_dispatch:
+    inputs:
+      previous:
+        description: Previous stable version (without v)
+        required: true
+        type: string
+permissions:
+  contents: read
+jobs:
+  upgrade:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        edition: [installer, portable]
+    env:
+      MB_PREVIOUS_VERSION: ${{ inputs.previous }}
+      EDITION: ${{ matrix.edition }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci --ignore-scripts --no-audit
+      - name: Fetch verified baseline and target release files
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $previous = $env:MB_PREVIOUS_VERSION
+          if ($previous -notmatch '^[0-9]+[.][0-9]+[.][0-9]+$') { throw 'Invalid baseline version' }
+          $latest = gh api "repos/$env:GITHUB_REPOSITORY/releases/latest" | ConvertFrom-Json
+          $target = (Get-Content package.json -Raw | ConvertFrom-Json).version
+          if ($latest.tag_name -ne "v$target" -or [version]$target -le [version]$previous) { throw 'Check release versions' }
+          $baseline = gh api "repos/$env:GITHUB_REPOSITORY/releases/tags/v$previous" | ConvertFrom-Json
+          if ($baseline.draft -or $baseline.prerelease -or $baseline.tag_name -ne "v$previous") { throw 'Invalid baseline release' }
+          function Download($release, $name, $dir) {
+            gh release download $release.tag_name --pattern $name --dir $dir
+            if ($LASTEXITCODE) { throw 'Release download failed' }
+            $asset = $release.assets | Where-Object name -eq $name
+            if ($asset.digest -ne ('sha256:' + (Get-FileHash "$dir/$name").Hash)) { throw 'Invalid SHA-256' }
+            Write-Output "Verified $name"
+          }
+          if ($env:EDITION -eq 'portable') {
+            Download $baseline "Multi-Browser-Portable-$previous-x64.zip" baseline
+            Download $latest 'portable.yml' release
+            Expand-Archive -LiteralPath "baseline/Multi-Browser-Portable-$previous-x64.zip" -DestinationPath baseline/portable
+            "MB_PORTABLE_BASELINE=$pwd/baseline/portable" >> $env:GITHUB_ENV
+            'MB_PORTABLE_MODE=github' >> $env:GITHUB_ENV
+          } else {
+            Download $baseline "Multi-Browser-Setup-$previous.exe" baseline
+            Download $latest "Multi-Browser-Setup-$target.exe" release
+            $dir = Join-Path $env:RUNNER_TEMP 'UpgradeTest'
+            $installer = Start-Process -WindowStyle Hidden -Wait -PassThru -FilePath "baseline/Multi-Browser-Setup-$previous.exe" -ArgumentList '/S',('/D=' + $dir)
+            if ($installer.ExitCode) { throw 'Baseline install failed' }
+            "MB_COMPILED_APP_EXE_PATH=$dir/Multi Browser.exe" >> $env:GITHUB_ENV
+            "MB_UPGRADE_TARGET=$target" >> $env:GITHUB_ENV
+          }
+      - name: Verify automatic upgrade, restart, both partitions and routes
+        run: npx playwright test container-isolation -g 'keeps cookies' --reporter=list
